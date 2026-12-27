@@ -37,7 +37,57 @@ static const char s_date[]         = "\x0820261214";
 static bool s_started;
 static bool s_steering;
 static volatile bool s_joined;
+static volatile bool s_on_off;
+static volatile uint32_t s_on_off_seq;
 static int64_t s_next_steer_us;
+
+static void report_on_off(void *ctx)
+{
+    (void)ctx;
+    if (!s_joined) {
+        return;
+    }
+    ezb_zcl_report_attr_cmd_t req = {
+        .cmd_ctrl = {
+            .dst_addr = { .addr_mode = EZB_ADDR_MODE_SHORT, .u.short_addr = 0 },
+            .src_ep = EP_ID,
+            .dst_ep = 1,
+            .cluster_id = EZB_ZCL_CLUSTER_ID_ON_OFF,
+            .manuf_code = EZB_ZCL_STD_MANUF_CODE,
+            .fc = { .direction = EZB_ZCL_CMD_DIRECTION_TO_CLI, .dis_default_rsp = 1 },
+        },
+        .payload = { .attr_id = 0x0000 },
+    };
+    ezb_err_t err = ezb_zcl_report_attr_cmd_req(&req);
+    if (err != EZB_ERR_NONE) {
+        ESP_LOGW(TAG, "on_off report submit failed: %d", (int)err);
+    }
+}
+
+static void zcl_action(ezb_zcl_core_action_callback_id_t id, void *message)
+{
+    if (id != EZB_ZCL_CORE_SET_ATTR_VALUE_CB_ID || !message) {
+        return;
+    }
+    ezb_zcl_set_attr_value_message_t *m = (ezb_zcl_set_attr_value_message_t *)message;
+    if (m->info.status != EZB_ZCL_STATUS_SUCCESS ||
+        m->info.dst_ep != EP_ID ||
+        m->info.cluster_id != EZB_ZCL_CLUSTER_ID_ON_OFF ||
+        m->in.attribute.id != 0x0000 ||
+        m->in.attribute.data.type != EZB_ZCL_ATTR_TYPE_BOOL ||
+        m->in.attribute.data.size != 1 ||
+        !m->in.attribute.data.value) {
+        return;
+    }
+    bool on = (*(const uint8_t *)m->in.attribute.data.value) != 0;
+    s_on_off = on;
+    s_on_off_seq = s_on_off_seq + 1;
+    ESP_LOGI(TAG, "ZCL On/Off EP%u -> %s", (unsigned)EP_ID, on ? "ON" : "OFF");
+    esp_err_t err = esp_zigbee_task_queue_post(report_on_off, NULL);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "on_off immediate report deferred: %d", (int)err);
+    }
+}
 
 static bool app_signal(const ezb_app_signal_t *signal)
 {
@@ -101,6 +151,8 @@ static ezb_zcl_cluster_desc_t create_cluster(uint16_t cluster_id, const void *co
         return ezb_zcl_temperature_measurement_create_cluster_desc(config, role);
     case 0x0405:
         return ezb_zcl_rel_humidity_measurement_create_cluster_desc(config, role);
+    case 0x0006:
+        return ezb_zcl_on_off_create_cluster_desc(config, role);
     default:
         return NULL;
     }
@@ -215,6 +267,7 @@ esp_err_t tg_node_start(const tg_node_cluster_t *clusters, size_t count)
         return ESP_FAIL;
     }
 
+    ezb_zcl_core_action_handler_register(zcl_action);
     err = esp_zigbee_start(false);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "stack start failed: %d", err);
@@ -293,4 +346,14 @@ bool tg_node_joined(void)
         return false;
     }
     return s_joined;
+}
+
+bool tg_node_get_on_off(void)
+{
+    return s_on_off;
+}
+
+uint32_t tg_node_on_off_seq(void)
+{
+    return s_on_off_seq;
 }

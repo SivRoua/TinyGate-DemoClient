@@ -7,6 +7,7 @@
 //!   光敏电阻 AO -> GPIO2（ADC1_CH2）
 //!   DHT11 DATA  -> GPIO19，VCC -> 3V3，GND -> GND（建议 DATA–3V3 并 4.7–10 kΩ 上拉）
 
+mod actuator;
 mod dht11;
 
 use std::ffi::c_void;
@@ -26,6 +27,7 @@ const ROLE_SERVER: u8 = 1;
 const CLUSTER_ILLUMINANCE: u16 = 0x0400;
 const CLUSTER_TEMPERATURE: u16 = 0x0402;
 const CLUSTER_HUMIDITY: u16 = 0x0405;
+const CLUSTER_ON_OFF: u16 = 0x0006;
 const ATTR_MEASURED_VALUE: u16 = 0x0000;
 
 /// 手完全遮住光敏电阻头时的 AO 电压（0%）。
@@ -35,6 +37,12 @@ const BRIGHT_MV: u16 = 62;
 const WINDOW_MS: u64 = 150;
 const MEDIAN_LEN: usize = 3;
 const DHT_INTERVAL: Duration = Duration::from_secs(2);
+/// DHT11 湿度单点偏置校准（0.01 %RH）：对照小米温湿度计（48% vs DHT11 40%）+8.00 %RH。
+const HUMIDITY_OFFSET_CENTI: i32 = 800;
+
+fn calibrate_humidity(raw_centi: u16) -> u16 {
+    (i32::from(raw_centi) + HUMIDITY_OFFSET_CENTI).clamp(0, 10_000) as u16
+}
 
 /// 与 `ezb_zcl_*_measurement_cluster_server_config_t` 对齐的配置结构。
 #[repr(C)]
@@ -60,6 +68,11 @@ struct HumidityConfig {
 
 /// 与 `tg_node_cluster_t` 对齐的一条传感器簇描述。
 #[repr(C)]
+struct OnOffConfig {
+    on_off: bool,
+}
+
+#[repr(C)]
 struct ClusterSpec {
     cluster_id: u16,
     role: u8,
@@ -79,6 +92,8 @@ unsafe extern "C" {
         value: *const c_void,
     ) -> i32;
     fn tg_node_joined() -> bool;
+    fn tg_node_get_on_off() -> bool;
+    fn tg_node_on_off_seq() -> u32;
 }
 
 fn mv_to_percent(mv: u16) -> i32 {
@@ -124,6 +139,7 @@ fn main() -> Result<()> {
     };
     let mut channel = AdcChannelDriver::new(&adc, peripherals.pins.gpio2, &config)?;
     dht11::init();
+    actuator::init();
 
     let illuminance = IlluminanceConfig {
         measured_value: 1,
@@ -140,6 +156,7 @@ fn main() -> Result<()> {
         min_measured_value: 0, // 0.00 %RH
         max_measured_value: 10000,
     };
+    let on_off = OnOffConfig { on_off: false };
     let clusters = [
         ClusterSpec {
             cluster_id: CLUSTER_ILLUMINANCE,
@@ -159,6 +176,12 @@ fn main() -> Result<()> {
             reserved: 0,
             config: &humidity as *const _ as *const c_void,
         },
+        ClusterSpec {
+            cluster_id: CLUSTER_ON_OFF,
+            role: ROLE_SERVER,
+            reserved: 0,
+            config: &on_off as *const _ as *const c_void,
+        },
     ];
 
     let err = unsafe { tg_node_start(clusters.as_ptr(), clusters.len()) };
@@ -169,6 +192,8 @@ fn main() -> Result<()> {
     let mut history = [0u16; MEDIAN_LEN];
     let mut round: u32 = 0;
     let mut next_dht = Instant::now();
+    let mut last_switch_seq: u32 = 0;
+    let mut switch_on = false;
 
     loop {
         // 光敏电阻：150 ms 窗口平均 + 3 窗中值。
@@ -209,7 +234,8 @@ fn main() -> Result<()> {
         let now = Instant::now();
         let mut climate = None;
         if now >= next_dht {
-            if let Some((temp_centi, humi_centi)) = dht11::read() {
+            if let Some((temp_centi, raw_humi_centi)) = dht11::read() {
+                let humi_centi = calibrate_humidity(raw_humi_centi);
                 let temp_err = set_attribute(
                     CLUSTER_TEMPERATURE,
                     &temp_centi as *const i16 as *const c_void,
@@ -219,7 +245,7 @@ fn main() -> Result<()> {
                 if temp_err != 0 || humi_err != 0 {
                     warn!("set climate attributes failed: t={temp_err} h={humi_err}");
                 }
-                climate = Some((temp_centi, humi_centi));
+                climate = Some((temp_centi, humi_centi, raw_humi_centi));
             } else {
                 warn!("DHT11 read failed");
             }
@@ -232,24 +258,39 @@ fn main() -> Result<()> {
         };
 
         info!(
-            "AO={:4} mV  pct={:3} %  measured={:5}  zb={}  jitter {} mV / {}",
+            "AO={:4} mV  pct={:3} %  measured={:5}  zb={}  sw={}  jitter {} mV / {}",
             stable,
             pct,
             measured,
             if joined { "joined" } else { "steering" },
+            if switch_on { "ON" } else { "OFF" },
             max.saturating_sub(min),
             n
         );
-        if let Some((temp_centi, humi_centi)) = climate {
+        if let Some((temp_centi, humi_centi, raw_humi_centi)) = climate {
             info!(
-                "DHT11  temp={}.{:02} C  humidity={}.{:02} %RH",
+                "DHT11  temp={}.{:02} C  humidity={}.{:02} %RH (raw={}.{:02})",
                 temp_centi / 100,
                 (temp_centi % 100).abs(),
                 humi_centi / 100,
-                humi_centi % 100
+                humi_centi % 100,
+                raw_humi_centi / 100,
+                raw_humi_centi % 100
             );
         }
 
-        FreeRtos::delay_ms(350);
+        // Poll ZCL On/Off changes every 25 ms for responsive On/Off actuation.
+        for _ in 0..14 {
+            let seq = unsafe { tg_node_on_off_seq() };
+            if seq != last_switch_seq {
+                last_switch_seq = seq;
+                let on = unsafe { tg_node_get_on_off() };
+                if on != switch_on {
+                    switch_on = on;
+                    actuator::set(on);
+                }
+            }
+            FreeRtos::delay_ms(25);
+        }
     }
 }

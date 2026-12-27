@@ -98,3 +98,13 @@ TinyGate-DemoClient/
 ---
 
 A course design for IoT communication technology course.
+
+---
+
+## 2026-12-27 更新说明
+
+- **DHT11 湿度单点校准**：在 `zigbee-node/src/main.rs` 中加入 `+8.00 %RH` 单点偏置并限幅至 `[0, 100] %RH`（经与小米温湿度计实机比对校准）。
+- **新增标准 ZCL `On/Off (0x0006)` Server 簇（EP1）**：
+  - `components/tg_node/src/tg_node.c` 注册 `0x0006` 与 `ezb_zcl_core_action_handler_register` 回调，收到开关命令后立即回传属性报告给协调器。
+  - `src/actuator.rs` 默认作为纯协议虚拟开关（不驱动任何未接引脚），避免误触无关 GPIO；若外接执行器，可在编译期指定 `TG_ACTUATOR_GPIO=<pin>`（可选 `TG_ACTUATOR_ACTIVE_LOW=1`）。
+  - 注：项目实物蜂鸣器连接在 ESP32-S3 BLE 节点的 `GPIO21`，不在本 C6 节点上。
