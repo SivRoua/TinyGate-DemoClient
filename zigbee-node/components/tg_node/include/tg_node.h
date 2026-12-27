@@ -38,10 +38,6 @@ esp_err_t tg_node_set_attribute(uint8_t endpoint, uint16_t cluster_id, uint8_t r
 /* Whether the node is currently on a network. */
 bool tg_node_joined(void);
 
-/* Current ZCL On/Off (0x0006) server state on EP1 and monotonic update counter. */
-bool tg_node_get_on_off(void);
-uint32_t tg_node_on_off_seq(void);
-
 #ifdef __cplusplus
 }
 #endif
