@@ -35,6 +35,12 @@ const BRIGHT_MV: u16 = 62;
 const WINDOW_MS: u64 = 150;
 const MEDIAN_LEN: usize = 3;
 const DHT_INTERVAL: Duration = Duration::from_secs(2);
+/// 单点偏置湿度校准（与小米温湿度计实测比对：+8.00 %RH，限幅 [0, 100] %RH）。
+const HUMIDITY_OFFSET_CENTI: i32 = 800;
+
+fn calibrate_humidity(raw_centi: u16) -> u16 {
+    (i32::from(raw_centi) + HUMIDITY_OFFSET_CENTI).clamp(0, 10_000) as u16
+}
 
 /// 与 `ezb_zcl_*_measurement_cluster_server_config_t` 对齐的配置结构。
 #[repr(C)]
@@ -209,7 +215,8 @@ fn main() -> Result<()> {
         let now = Instant::now();
         let mut climate = None;
         if now >= next_dht {
-            if let Some((temp_centi, humi_centi)) = dht11::read() {
+            if let Some((temp_centi, raw_humi_centi)) = dht11::read() {
+                let humi_centi = calibrate_humidity(raw_humi_centi);
                 let temp_err = set_attribute(
                     CLUSTER_TEMPERATURE,
                     &temp_centi as *const i16 as *const c_void,
@@ -219,7 +226,7 @@ fn main() -> Result<()> {
                 if temp_err != 0 || humi_err != 0 {
                     warn!("set climate attributes failed: t={temp_err} h={humi_err}");
                 }
-                climate = Some((temp_centi, humi_centi));
+                climate = Some((temp_centi, humi_centi, raw_humi_centi));
             } else {
                 warn!("DHT11 read failed");
             }
@@ -240,13 +247,15 @@ fn main() -> Result<()> {
             max.saturating_sub(min),
             n
         );
-        if let Some((temp_centi, humi_centi)) = climate {
+        if let Some((temp_centi, humi_centi, raw_humi_centi)) = climate {
             info!(
-                "DHT11  temp={}.{:02} C  humidity={}.{:02} %RH",
+                "DHT11  temp={}.{:02} C  humidity={}.{:02} %RH (raw={}.{:02})",
                 temp_centi / 100,
                 (temp_centi % 100).abs(),
                 humi_centi / 100,
-                humi_centi % 100
+                humi_centi % 100,
+                raw_humi_centi / 100,
+                raw_humi_centi % 100
             );
         }
 
