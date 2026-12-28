@@ -2,8 +2,8 @@
 //!
 //! Wiring:
 //! - LED:    GPIO4  -> 220Ω~1kΩ -> LED anode, LED cathode -> GND (5 kHz LEDC PWM)
-//! - Buzzer: GPIO21 -> active buzzer IN, GND -> GND (default active-high DC;
-//!           override via `TG_BUZZER_ACTIVE_LOW=1` or `TG_BUZZER_PWM_HZ=2700`)
+//! - Buzzer: GPIO21 -> active buzzer IN, GND -> GND (default active-low DC;
+//!           override via `TG_BUZZER_ACTIVE_LOW=0` or `TG_BUZZER_PWM_HZ=2700`)
 //!
 //! BLE GATT controller service (`6f1a1001-...`):
 //! - `6f1a1002-...` (EP1): LED brightness `0..=100` (%)

@@ -1,8 +1,8 @@
 //! Buzzer driver on ESP32-S3 GPIO21.
 //!
-//! Defaults to active-high push-pull DC output (preloaded LOW before enabling
+//! Defaults to active-low push-pull DC output (preloaded HIGH before enabling
 //! output so there is no boot chirp). Build-time overrides:
-//! - `TG_BUZZER_ACTIVE_LOW=1`: drive LOW to sound, HIGH to silence.
+//! - `TG_BUZZER_ACTIVE_LOW=0`: drive HIGH to sound, LOW to silence.
 //! - `TG_BUZZER_PWM_HZ=2700`: use LEDC PWM (timer1/channel1, 50% duty) for a
 //!   passive piezoelectric buzzer instead of DC HIGH/LOW.
 use anyhow::Result;
@@ -32,8 +32,8 @@ const fn parse_u32(s: &str, fallback: u32) -> u32 {
 
 pub const BUZZER_GPIO: u32 = 21;
 pub const BUZZER_ACTIVE_LOW: bool = match option_env!("TG_BUZZER_ACTIVE_LOW") {
-    Some(v) => parse_u32(v, 0) != 0,
-    None => false,
+    Some(v) => parse_u32(v, 1) != 0,
+    None => true,
 };
 pub const BUZZER_PWM_HZ: u32 = match option_env!("TG_BUZZER_PWM_HZ") {
     Some(v) => parse_u32(v, 0),
