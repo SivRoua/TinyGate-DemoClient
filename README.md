@@ -135,3 +135,10 @@ TinyGate-DemoClient/
 ---
 
 A course design for IoT communication technology course.
+
+---
+
+## 2026-12-27 更新说明
+
+- **DHT11 湿度单点校准**：在 `zigbee-node/src/main.rs` 中加入 `+8.00 %RH` 单点偏置并限幅至 `[0, 100] %RH`（经与小米温湿度计实测比对校准）。
+- **节点职责说明**：本 C6 节点仅作为纯 Zigbee 传感器（照度 + 温度 + 湿度），不再挂载虚拟 `On/Off (0x0006)` 开关；项目实物蜂鸣器实际连接在 ESP32-S3 BLE 节点的 `GPIO21`。
