@@ -1,12 +1,19 @@
-//! TinyGate S3 BLE controller node.
+//! TinyGate S3 BLE controller node (LED PWM + GPIO21 Buzzer).
 //!
-//! Wiring: GPIO4 -> 220Ω~1kΩ -> LED anode, LED cathode -> GND.
-//! BLE GATT controller service accepts a brightness byte (0..=100) and drives
-//! the LED through LEDC PWM; reads and indications report the current value.
+//! Wiring:
+//! - LED:    GPIO4  -> 220Ω~1kΩ -> LED anode, LED cathode -> GND (5 kHz LEDC PWM)
+//! - Buzzer: GPIO21 -> active buzzer IN, GND -> GND (default active-high DC;
+//!           override via `TG_BUZZER_ACTIVE_LOW=1` or `TG_BUZZER_PWM_HZ=2700`)
+//!
+//! BLE GATT controller service (`6f1a1001-...`):
+//! - `6f1a1002-...` (EP1): LED brightness `0..=100` (%)
+//! - `6f1a1003-...` (EP2): Buzzer power `0` (OFF) / `1` (ON)
 mod ble;
+mod buzzer;
 mod pwm;
 
 use anyhow::Result;
+use buzzer::Buzzer;
 use esp_idf_svc::hal::delay::FreeRtos;
 use esp_idf_svc::hal::ledc::{config::TimerConfig, LedcTimerDriver, Resolution};
 use esp_idf_svc::hal::peripherals::Peripherals;
@@ -20,6 +27,7 @@ const LED_GPIO: &str = "GPIO4";
 const PWM_FREQUENCY_HZ: u32 = 5_000;
 const RESOLUTION: Resolution = Resolution::Bits12;
 const INITIAL_BRIGHTNESS: u8 = 0;
+const INITIAL_BUZZER: bool = false;
 
 fn main() -> Result<()> {
     link_patches();
@@ -43,14 +51,22 @@ fn main() -> Result<()> {
         INITIAL_BRIGHTNESS
     );
 
-    let controller = ble::BleController::init(peripherals.modem, INITIAL_BRIGHTNESS)?;
+    let mut buzzer = Buzzer::new(
+        peripherals.ledc.channel1,
+        peripherals.ledc.timer1,
+        peripherals.pins.gpio21,
+    )?;
+
+    let controller = ble::BleController::init(peripherals.modem, INITIAL_BRIGHTNESS, INITIAL_BUZZER)?;
     info!(
-        "BLE controller ready (brightness {}%), waiting for writes 0..=100%",
-        controller.brightness()
+        "BLE controller ready (brightness {}%, buzzer {})",
+        controller.brightness(),
+        if controller.buzzer() { "ON" } else { "OFF" }
     );
 
     loop {
-        if let Some(percent) = controller.poll()? {
+        let update = controller.poll()?;
+        if let Some(percent) = update.brightness {
             let duty = led.set_brightness(percent)?;
             info!(
                 "brightness {}% -> duty {}/{} ({}%)",
@@ -59,6 +75,10 @@ fn main() -> Result<()> {
                 led.max_duty(),
                 pwm::duty_percent(duty, led.max_duty())
             );
+        }
+        if let Some(on) = update.buzzer {
+            buzzer.set(on)?;
+            info!("buzzer GPIO21 -> {}", if buzzer.is_on() { "ON" } else { "OFF" });
         }
         FreeRtos::delay_ms(20);
     }

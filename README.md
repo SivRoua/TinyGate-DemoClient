@@ -32,7 +32,8 @@ C 组件只提供 `tg_node_start(clusters, count)` 和 `tg_node_set_attribute(..
 | 项 | UUID | 说明 |
 | --- | --- | --- |
 | Service | `6f1a1001-7d3c-4c1e-9a7f-74696e796761` | TinyGate BLE 控制器服务（可发现，连接后无需配对） |
-| Brightness 特征 | `6f1a1002-7d3c-4c1e-9a7f-74696e796761` | Read / Write / Write Without Response / Indicate；值为 1 字节 `0..=100`（%），非法值返回 ATT `Value Not Allowed`，写成功后通过 Indicate 回报新值 |
+| Brightness 特征（EP1） | `6f1a1002-7d3c-4c1e-9a7f-74696e796761` | Read / Write / Write Without Response / Indicate；值为 1 字节 `0..=100`（%），非法值返回 ATT `Value Not Allowed`，写成功后通过 Indicate 回报新值 |
+| Buzzer Power 特征（EP2） | `6f1a1003-7d3c-4c1e-9a7f-74696e796761` | Read / Write / Write Without Response / Indicate；值为 1 字节 `0`（关）/ `1`（开），驱动 `GPIO21` 蜂鸣器（默认高电平有源；可选 `TG_BUZZER_ACTIVE_LOW=1` 或 `TG_BUZZER_PWM_HZ=2700` 无源 PWM） |
 
 ### ESP32-C6 Zigbee 节点
 

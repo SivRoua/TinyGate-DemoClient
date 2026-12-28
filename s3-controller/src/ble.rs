@@ -1,13 +1,13 @@
-//! NimBLE GATT controller service for the TinyGate S3 LED controller.
+//! NimBLE GATT controller service for the TinyGate S3 LED + Buzzer controller.
 //!
 //! Service: `6f1a1001-7d3c-4c1e-9a7f-74696e796761`
-//! Characteristic: `6f1a1002-7d3c-4c1e-9a7f-74696e796761`
-//!   - Read: current brightness as one byte, 0..=100 (%)
-//!   - Write / Write Without Response: one byte 0..=100 (%)
-//!   - Indicate: emits the new brightness after each accepted write
+//! - Brightness (`6f1a1002-7d3c-4c1e-9a7f-74696e796761`):
+//!   Read / Write / WriteNoRsp / Indicate; 1 byte `0..=100` (%).
+//! - Buzzer Power (`6f1a1003-7d3c-4c1e-9a7f-74696e796761`):
+//!   Read / Write / WriteNoRsp / Indicate; 1 byte `0` (OFF) or `1` (ON).
 //!
 //! The GATT callback runs on the NimBLE host task and only updates atomics;
-//! the main loop applies the value to LEDC and sends indications.
+//! the main loop applies changes to LEDC/GPIO and sends indications.
 use anyhow::Result;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 use esp_idf_svc::ble::gap::{BleAdvFields, BleAdvParams, GapEvent};
@@ -22,10 +22,13 @@ pub const SERVICE_UUID: BleUuid =
     BleUuid::uuid128(0x6f1a1001_7d3c4c1e_9a7f7469_6e796761);
 pub const BRIGHTNESS_UUID: BleUuid =
     BleUuid::uuid128(0x6f1a1002_7d3c4c1e_9a7f7469_6e796761);
+pub const BUZZER_UUID: BleUuid =
+    BleUuid::uuid128(0x6f1a1003_7d3c4c1e_9a7f7469_6e796761);
 
 gatt_services!(SERVICES {
     primary(SERVICE_UUID) {
         chr(BRIGHTNESS_UUID, Read | Write | WriteNoRsp | Indicate);
+        chr(BUZZER_UUID, Read | Write | WriteNoRsp | Indicate);
     }
 });
 
@@ -37,11 +40,23 @@ const ATT_ERR_VALUE_NOT_ALLOWED: u8 = 0x13;
 static BRIGHTNESS: AtomicU8 = AtomicU8::new(0);
 static BRIGHTNESS_HANDLE: AtomicU16 = AtomicU16::new(0);
 static BRIGHTNESS_CHANGED: AtomicBool = AtomicBool::new(false);
-static NEEDS_ADVERTISING: AtomicBool = AtomicBool::new(false);
-static SUBSCRIBERS: Mutex<Vec<ConnHandle>> = Mutex::new(Vec::new());
 
-fn subscribers() -> std::sync::MutexGuard<'static, Vec<ConnHandle>> {
-    SUBSCRIBERS
+static BUZZER: AtomicBool = AtomicBool::new(false);
+static BUZZER_HANDLE: AtomicU16 = AtomicU16::new(0);
+static BUZZER_CHANGED: AtomicBool = AtomicBool::new(false);
+
+static NEEDS_ADVERTISING: AtomicBool = AtomicBool::new(false);
+static BRIGHTNESS_SUBS: Mutex<Vec<ConnHandle>> = Mutex::new(Vec::new());
+static BUZZER_SUBS: Mutex<Vec<ConnHandle>> = Mutex::new(Vec::new());
+
+fn brightness_subs() -> std::sync::MutexGuard<'static, Vec<ConnHandle>> {
+    BRIGHTNESS_SUBS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn buzzer_subs() -> std::sync::MutexGuard<'static, Vec<ConnHandle>> {
+    BUZZER_SUBS
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
 }
@@ -58,6 +73,9 @@ fn device_name() -> String {
 }
 
 fn on_gatts(event: GattsEvent<'_>) -> u8 {
+    let brightness_h = BRIGHTNESS_HANDLE.load(Ordering::Relaxed);
+    let buzzer_h = BUZZER_HANDLE.load(Ordering::Relaxed);
+
     match event {
         GattsEvent::Register(BleGattRegister::Characteristic {
             uuid, val_handle, ..
@@ -66,23 +84,44 @@ fn on_gatts(event: GattsEvent<'_>) -> u8 {
             info!("BLE GATT brightness characteristic registered (handle {val_handle})");
             0
         }
+        GattsEvent::Register(BleGattRegister::Characteristic {
+            uuid, val_handle, ..
+        }) if uuid == BUZZER_UUID => {
+            BUZZER_HANDLE.store(val_handle, Ordering::Relaxed);
+            info!("BLE GATT buzzer characteristic registered (handle {val_handle})");
+            0
+        }
         GattsEvent::Read {
             attr_handle,
             mut reply,
             ..
-        } if attr_handle == BRIGHTNESS_HANDLE.load(Ordering::Relaxed) => {
+        } if attr_handle == brightness_h && brightness_h != 0 => {
             let value = [BRIGHTNESS.load(Ordering::Relaxed)];
             match reply.append(&value) {
                 Ok(()) => 0,
                 Err(error) => {
-                    warn!("BLE read reply failed: {error}");
+                    warn!("BLE brightness read reply failed: {error}");
+                    ATT_ERR_UNLIKELY
+                }
+            }
+        }
+        GattsEvent::Read {
+            attr_handle,
+            mut reply,
+            ..
+        } if attr_handle == buzzer_h && buzzer_h != 0 => {
+            let value = [u8::from(BUZZER.load(Ordering::Relaxed))];
+            match reply.append(&value) {
+                Ok(()) => 0,
+                Err(error) => {
+                    warn!("BLE buzzer read reply failed: {error}");
                     ATT_ERR_UNLIKELY
                 }
             }
         }
         GattsEvent::Write {
             attr_handle, data, ..
-        } if attr_handle == BRIGHTNESS_HANDLE.load(Ordering::Relaxed) => {
+        } if attr_handle == brightness_h && brightness_h != 0 => {
             let mut buffer = [0u8; 8];
             match data.read(&mut buffer) {
                 Ok(1) => {
@@ -106,14 +145,41 @@ fn on_gatts(event: GattsEvent<'_>) -> u8 {
                 }
             }
         }
+        GattsEvent::Write {
+            attr_handle, data, ..
+        } if attr_handle == buzzer_h && buzzer_h != 0 => {
+            let mut buffer = [0u8; 8];
+            match data.read(&mut buffer) {
+                Ok(1) => {
+                    let requested = buffer[0];
+                    if requested > 1 {
+                        warn!("BLE buzzer write rejected: {requested} (expected 0 or 1)");
+                        return ATT_ERR_VALUE_NOT_ALLOWED;
+                    }
+                    let on = requested == 1;
+                    BUZZER.store(on, Ordering::Relaxed);
+                    BUZZER_CHANGED.store(true, Ordering::Relaxed);
+                    info!("BLE buzzer write: {}", if on { "ON" } else { "OFF" });
+                    0
+                }
+                Ok(length) => {
+                    warn!("BLE buzzer write rejected: {length} bytes (expected 1)");
+                    ATT_ERR_INVALID_LENGTH
+                }
+                Err(error) => {
+                    warn!("BLE buzzer write read failed: {error}");
+                    ATT_ERR_UNLIKELY
+                }
+            }
+        }
         GattsEvent::SubscriptionChanged {
             conn_handle,
             attr_handle,
             cur_notify,
             cur_indicate,
             ..
-        } if attr_handle == BRIGHTNESS_HANDLE.load(Ordering::Relaxed) => {
-            let mut subs = subscribers();
+        } if attr_handle == brightness_h && brightness_h != 0 => {
+            let mut subs = brightness_subs();
             subs.retain(|&handle| handle != conn_handle);
             let subscribed = cur_notify || cur_indicate;
             if subscribed {
@@ -121,6 +187,25 @@ fn on_gatts(event: GattsEvent<'_>) -> u8 {
             }
             info!(
                 "BLE brightness indications {} for conn {conn_handle}",
+                if subscribed { "enabled" } else { "disabled" }
+            );
+            0
+        }
+        GattsEvent::SubscriptionChanged {
+            conn_handle,
+            attr_handle,
+            cur_notify,
+            cur_indicate,
+            ..
+        } if attr_handle == buzzer_h && buzzer_h != 0 => {
+            let mut subs = buzzer_subs();
+            subs.retain(|&handle| handle != conn_handle);
+            let subscribed = cur_notify || cur_indicate;
+            if subscribed {
+                subs.push(conn_handle);
+            }
+            info!(
+                "BLE buzzer indications {} for conn {conn_handle}",
                 if subscribed { "enabled" } else { "disabled" }
             );
             0
@@ -155,7 +240,8 @@ fn on_gap(event: GapEvent) -> i32 {
             conn_handle,
             reason,
         } => {
-            subscribers().retain(|&handle| handle != conn_handle);
+            brightness_subs().retain(|&handle| handle != conn_handle);
+            buzzer_subs().retain(|&handle| handle != conn_handle);
             NEEDS_ADVERTISING.store(true, Ordering::Relaxed);
             info!("BLE disconnected: conn {conn_handle}, reason {reason}");
         }
@@ -167,21 +253,33 @@ fn on_gap(event: GapEvent) -> i32 {
     0
 }
 
+#[derive(Default)]
+pub struct PollUpdate {
+    pub brightness: Option<u8>,
+    pub buzzer: Option<bool>,
+}
+
 pub struct BleController<'d> {
     driver: BleDriver<'d, &'static GattServices<2>>,
     name: String,
 }
 
 impl<'d> BleController<'d> {
-    pub fn init<M>(modem: M, initial_brightness: u8) -> Result<Self>
+    pub fn init<M>(modem: M, initial_brightness: u8, initial_buzzer: bool) -> Result<Self>
     where
         M: BluetoothModemPeripheral + 'd,
     {
         BRIGHTNESS.store(initial_brightness.min(100), Ordering::Relaxed);
         BRIGHTNESS_CHANGED.store(false, Ordering::Relaxed);
         BRIGHTNESS_HANDLE.store(0, Ordering::Relaxed);
+
+        BUZZER.store(initial_buzzer, Ordering::Relaxed);
+        BUZZER_CHANGED.store(false, Ordering::Relaxed);
+        BUZZER_HANDLE.store(0, Ordering::Relaxed);
+
         NEEDS_ADVERTISING.store(false, Ordering::Relaxed);
-        subscribers().clear();
+        brightness_subs().clear();
+        buzzer_subs().clear();
 
         let name = device_name();
         let driver = BleDriver::new_with_services(modem, &SERVICES)?;
@@ -193,40 +291,50 @@ impl<'d> BleController<'d> {
         Ok(Self { driver, name })
     }
 
-    /// Start/restart advertising, apply pending brightness changes and notify
-    /// subscribers. Returns the new brightness when a write arrived.
-    pub fn poll(&self) -> Result<Option<u8>> {
+    /// Start/restart advertising, apply pending brightness/buzzer changes and
+    /// indicate subscribers.
+    pub fn poll(&self) -> Result<PollUpdate> {
         if NEEDS_ADVERTISING.swap(false, Ordering::Relaxed)
             && let Err(error) = self.start_advertising()
         {
             warn!("BLE advertising start failed: {error}");
         }
+        let mut update = PollUpdate::default();
         if BRIGHTNESS_CHANGED.swap(false, Ordering::Relaxed) {
             let value = BRIGHTNESS.load(Ordering::Relaxed);
             self.indicate_brightness(value);
-            return Ok(Some(value));
+            update.brightness = Some(value);
         }
-        Ok(None)
+        if BUZZER_CHANGED.swap(false, Ordering::Relaxed) {
+            let on = BUZZER.load(Ordering::Relaxed);
+            self.indicate_buzzer(on);
+            update.buzzer = Some(on);
+        }
+        Ok(update)
     }
 
     pub fn brightness(&self) -> u8 {
         BRIGHTNESS.load(Ordering::Relaxed)
     }
 
+    pub fn buzzer(&self) -> bool {
+        BUZZER.load(Ordering::Relaxed)
+    }
+
     fn start_advertising(&self) -> Result<(), BleError> {
         ensure_addr(false)?;
         self.driver.set_device_name(&self.name)?;
         let fields = BleAdvFields {
-            flags: 0x06, // LE General Discoverable, BR/EDR unsupported
+            flags: 0x06,
             name: Some(&self.name),
             ..Default::default()
         };
         self.driver.adv_set_fields(&fields)?;
         let params = BleAdvParams {
-            conn_mode: 2,   // BLE_GAP_CONN_MODE_UND
-            disc_mode: 2,   // BLE_GAP_DISC_MODE_GEN
-            itvl_min: 0x30, // 30 ms, in 0.625 ms units
-            itvl_max: 0x60, // 60 ms
+            conn_mode: 2,
+            disc_mode: 2,
+            itvl_min: 0x30,
+            itvl_max: 0x60,
             ..Default::default()
         };
         self.driver.adv_start(0, &params)?;
@@ -239,11 +347,29 @@ impl<'d> BleController<'d> {
         if handle == 0 {
             return;
         }
-        let targets = subscribers().clone();
+        let targets = brightness_subs().clone();
         for conn_handle in targets {
             match self.driver.indicate(conn_handle, handle, &[value]) {
                 Ok(()) => debug!("BLE indicated brightness {value}% to conn {conn_handle}"),
-                Err(error) => warn!("BLE indicate to conn {conn_handle} failed: {error}"),
+                Err(error) => warn!("BLE brightness indicate to conn {conn_handle} failed: {error}"),
+            }
+        }
+    }
+
+    fn indicate_buzzer(&self, on: bool) {
+        let handle = BUZZER_HANDLE.load(Ordering::Relaxed);
+        if handle == 0 {
+            return;
+        }
+        let targets = buzzer_subs().clone();
+        let raw = [u8::from(on)];
+        for conn_handle in targets {
+            match self.driver.indicate(conn_handle, handle, &raw) {
+                Ok(()) => debug!(
+                    "BLE indicated buzzer {} to conn {conn_handle}",
+                    if on { "ON" } else { "OFF" }
+                ),
+                Err(error) => warn!("BLE buzzer indicate to conn {conn_handle} failed: {error}"),
             }
         }
     }
